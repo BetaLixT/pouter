@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type fieldSource int
@@ -241,6 +242,17 @@ func setValueFromString(val reflect.Value, strValue string) error {
 			return fmt.Errorf("cannot convert %q to boolean", strValue)
 		}
 		val.SetBool(b)
+
+	case reflect.Struct:
+		if val.Type() == reflect.TypeOf(time.Time{}) {
+			t, err := time.Parse(time.RFC3339, strValue)
+			if err != nil {
+				return fmt.Errorf("cannot convert %q to time (expected RFC3339)", strValue)
+			}
+			val.Set(reflect.ValueOf(t))
+		} else {
+			return fmt.Errorf("unsupported type %s for parameter binding", val.Type())
+		}
 
 	default:
 		return fmt.Errorf("unsupported type %s for parameter binding", val.Kind())
