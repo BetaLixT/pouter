@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -138,7 +139,9 @@ func (r *Router) addToSpec(meta endpointMeta) {
 
 	op.Parameters = r.extractParameters(meta)
 
-	if meta.binder != nil && meta.binder.hasBodyFields {
+	if meta.binder != nil && meta.binder.hasFileFields {
+		op.RequestBody = r.generateMultipartBody(meta)
+	} else if meta.binder != nil && meta.binder.hasBodyFields {
 		bodySchema := r.generateBodySchema(meta)
 		if bodySchema != nil {
 			op.RequestBody = &RequestBody{
@@ -227,6 +230,8 @@ func (r *Router) extractParameters(meta endpointMeta) []*Parameter {
 			param.In = "query"
 		case sourceHeader:
 			param.In = "header"
+		case sourceFile:
+			param.In = "file"
 		}
 
 		params = append(params, param)
@@ -271,6 +276,40 @@ func (r *Router) generateBodySchema(meta endpointMeta) *Schema {
 	}
 
 	return schema
+}
+
+func (r *Router) generateMultipartBody(meta endpointMeta) *RequestBody {
+	schema := &Schema{
+		Type:       "object",
+		Properties: make(map[string]*Schema),
+	}
+	var required []string
+
+	for _, binding := range meta.binder.bindings {
+		switch binding.source {
+		case sourceFile:
+			schema.Properties[binding.name] = &Schema{Type: "string", Format: "binary"}
+			if binding.isRequired {
+				required = append(required, binding.name)
+			}
+		case sourceBody:
+			schema.Properties[binding.name] = r.typeToSchema(binding.fieldType)
+			if binding.isRequired {
+				required = append(required, binding.name)
+			}
+		}
+	}
+
+	if len(required) > 0 {
+		schema.Required = required
+	}
+
+	return &RequestBody{
+		Required: true,
+		Content: map[string]MediaType{
+			"multipart/form-data": {Schema: schema},
+		},
+	}
 }
 
 func (r *Router) typeToSchema(t reflect.Type) *Schema {
@@ -332,8 +371,16 @@ func (r *Router) handleRequest(w http.ResponseWriter, req *http.Request, meta en
 	}
 
 	var body []byte
+	var form *multipart.Form
 	var err error
-	if req.Body != nil && req.ContentLength > 0 {
+
+	if meta.binder != nil && meta.binder.hasFileFields {
+		if err = req.ParseMultipartForm(32 << 20); err != nil {
+			http.Error(w, fmt.Sprintf(`{"error": "failed to parse multipart form: %s"}`, err.Error()), http.StatusBadRequest)
+			return
+		}
+		form = req.MultipartForm
+	} else if req.Body != nil && req.ContentLength > 0 {
 		body, err = io.ReadAll(req.Body)
 		if err != nil {
 			http.Error(w, fmt.Sprintf(`{"error": "failed to read request body: %s"}`, err.Error()), http.StatusBadRequest)
@@ -341,7 +388,7 @@ func (r *Router) handleRequest(w http.ResponseWriter, req *http.Request, meta en
 		}
 	}
 
-	respBody, statusCode, respHeaders, err := meta.httpHandler(ctx, pathParams, req.URL.Query(), req.Header, body)
+	respBody, statusCode, respHeaders, err := meta.httpHandler(ctx, pathParams, req.URL.Query(), req.Header, body, form)
 	if err != nil {
 		r.writeErrorResponse(w, err)
 		return

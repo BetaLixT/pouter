@@ -2,6 +2,7 @@ package pouter
 
 import (
 	"context"
+	"mime/multipart"
 	"reflect"
 	"regexp"
 )
@@ -62,6 +63,7 @@ type httpHandler func(
 	queryParams map[string][]string,
 	headers map[string][]string,
 	body []byte,
+	form *multipart.Form,
 ) (
 	respBody any,
 	statusCode int,
@@ -171,11 +173,11 @@ func createHTTPHandler[In, Out any](
 		}
 	}
 
-	return func(ctx context.Context, pathParams map[string]string, queryParams map[string][]string, headers map[string][]string, body []byte) (any, int, map[string]string, error) {
+	return func(ctx context.Context, pathParams map[string]string, queryParams map[string][]string, headers map[string][]string, body []byte, form *multipart.Form) (any, int, map[string]string, error) {
 		var req In
 
 		if !isEmptyIn {
-			val, err := bindRequest(binder, inType, pathParams, queryParams, headers, body)
+			val, err := bindRequest(binder, inType, pathParams, queryParams, headers, body, form)
 			if err != nil {
 				return nil, 0, nil, Error400BadRequest(err.Error())
 			}

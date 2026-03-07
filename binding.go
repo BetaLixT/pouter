@@ -3,6 +3,8 @@ package pouter
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"reflect"
 	"strconv"
 	"strings"
@@ -16,7 +18,15 @@ const (
 	sourcePath
 	sourceQuery
 	sourceHeader
+	sourceFile
 )
+
+// File holds the contents of an uploaded multipart file.
+type File struct {
+	Filename    string
+	ContentType string
+	Content     []byte
+}
 
 type fieldBinding struct {
 	index      int         // Field index in the struct
@@ -32,6 +42,7 @@ type fieldBinding struct {
 type requestBinder struct {
 	bindings      []fieldBinding
 	hasBodyFields bool
+	hasFileFields bool
 	bodyType      reflect.Type // Type for body-only fields (nil if no body fields)
 }
 
@@ -83,6 +94,15 @@ func analyzeRequestType(t reflect.Type) *requestBinder {
 			continue
 		}
 
+		if fileTag := field.Tag.Get("file"); fileTag != "" {
+			binding.source = sourceFile
+			binding.name = fileTag
+			binding.isRequired = !binding.isPointer
+			binder.bindings = append(binder.bindings, binding)
+			binder.hasFileFields = true
+			continue
+		}
+
 		// Check for header tag
 		if headerTag := field.Tag.Get("header"); headerTag != "" {
 			binding.source = sourceHeader
@@ -124,7 +144,7 @@ func analyzeRequestType(t reflect.Type) *requestBinder {
 
 // bindRequest binds values from various sources to a request struct
 // Returns the populated struct value
-func bindRequest(binder *requestBinder, t reflect.Type, pathParams map[string]string, queryParams map[string][]string, headers map[string][]string, body []byte) (reflect.Value, error) {
+func bindRequest(binder *requestBinder, t reflect.Type, pathParams map[string]string, queryParams map[string][]string, headers map[string][]string, body []byte, form *multipart.Form) (reflect.Value, error) {
 	// Handle pointer to struct
 	isPtr := t.Kind() == reflect.Ptr
 	if isPtr {
@@ -141,9 +161,50 @@ func bindRequest(binder *requestBinder, t reflect.Type, pathParams map[string]st
 		}
 	}
 
-	// Then bind non-body fields (path, query, header)
+	// Then bind non-body fields (path, query, header, file)
 	for _, binding := range binder.bindings {
 		if binding.source == sourceBody {
+			continue
+		}
+
+		// File fields are handled separately
+		if binding.source == sourceFile {
+			if form == nil {
+				if binding.isRequired {
+					return reflect.Value{}, fmt.Errorf("missing required file: %s", binding.name)
+				}
+				continue
+			}
+			files, ok := form.File[binding.name]
+			if !ok || len(files) == 0 {
+				if binding.isRequired {
+					return reflect.Value{}, fmt.Errorf("missing required file: %s", binding.name)
+				}
+				continue
+			}
+			fh := files[0]
+			f, err := fh.Open()
+			if err != nil {
+				return reflect.Value{}, fmt.Errorf("failed to open uploaded file %s: %w", binding.name, err)
+			}
+			content, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				return reflect.Value{}, fmt.Errorf("failed to read uploaded file %s: %w", binding.name, err)
+			}
+			fileVal := File{
+				Filename:    fh.Filename,
+				ContentType: fh.Header.Get("Content-Type"),
+				Content:     content,
+			}
+			field := val.Field(binding.index)
+			if binding.isPointer {
+				ptr := reflect.New(reflect.TypeOf(File{}))
+				ptr.Elem().Set(reflect.ValueOf(fileVal))
+				field.Set(ptr)
+			} else {
+				field.Set(reflect.ValueOf(fileVal))
+			}
 			continue
 		}
 
@@ -269,6 +330,8 @@ func sourceToString(s fieldSource) string {
 		return "query"
 	case sourceHeader:
 		return "header"
+	case sourceFile:
+		return "file"
 	default:
 		return "body"
 	}
@@ -301,6 +364,17 @@ func getHeaderBindings(binder *requestBinder) []fieldBinding {
 	var bindings []fieldBinding
 	for _, b := range binder.bindings {
 		if b.source == sourceHeader {
+			bindings = append(bindings, b)
+		}
+	}
+	return bindings
+}
+
+// getFileBindings returns File bindings
+func getFileBindings(binder *requestBinder) []fieldBinding {
+	var bindings []fieldBinding
+	for _, b := range binder.bindings {
+		if b.source == sourceFile {
 			bindings = append(bindings, b)
 		}
 	}
